@@ -8,24 +8,25 @@ import re
 
 # Comprueba si una dirección IPv4 cumple todas las reglas.
 def validar_ip(ip):
-    octetos = ip.split(".")
+    partes_ip = ip.split(".")
 
-    if len(octetos) != 4:
-        return False, "debe tener 4 octetos separados por puntos"
+    if len(partes_ip) != 4:
+        return False, f"debe tener 4 octetos separados por puntos y tiene {len(partes_ip)}"
 
-    for i, octeto in enumerate(octetos, start=1):
+    for posicion, numero_octeto in enumerate(partes_ip, start=1):
 
-        if octeto == "":
-            return False, f"el octeto {i} está vacío"
+        if numero_octeto == "":
+            return False, f"el octeto {posicion} está vacío"
 
-        if not octeto.isascii() or not octeto.isdigit():
-            return False, f"el octeto {i} no es un número válido"
+        if not numero_octeto.isascii() or not numero_octeto.isdigit():
+            return False, f"el octeto {posicion} ('{numero_octeto}') no es un número"
 
-        if len(octeto) > 1 and octeto.startswith("0"):
-            return False, f"el octeto {i} tiene ceros a la izquierda"
+        if len(numero_octeto) > 1 and numero_octeto.startswith("0"):
+            return False, f"el octeto {posicion} ('{numero_octeto}') tiene ceros a la izquierda"
 
-        if int(octeto) > 255:
-            return False, f"el octeto {i} está fuera del rango 0-255"
+        # Evita convertir números demasiado grandes a entero.
+        if len(numero_octeto) > 3 or int(numero_octeto) > 255:
+            return False, f"el octeto {posicion} ({numero_octeto}) está fuera del rango 0-255"
 
     return True, ""
 
@@ -42,12 +43,12 @@ def validar_mac(mac):
 
 # Busca la tarjeta de red activa y obtiene su dirección MAC.
 def obtener_mac():
-    sistema_operativo = platform.system()
+    sistema = platform.system()
 
     try:
-        if sistema_operativo == "Windows":
+        if sistema == "Windows":
 
-            orden_sistema = [
+            comando = [
                 "powershell",
                 "-NoProfile",
                 "-Command",
@@ -57,83 +58,96 @@ def obtener_mac():
             ]
 
             respuesta = subprocess.run(
-                orden_sistema,
+                comando,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5
             )
 
             if respuesta.returncode == 0:
-                datos = respuesta.stdout.strip().split("|", 1)
+                datos_adaptador = respuesta.stdout.strip().split("|", 1)
 
-                if len(datos) == 2:
-                    nombre_interfaz = datos[0].strip()
-                    direccion_mac = validar_mac(datos[1].strip())
+                if len(datos_adaptador) == 2:
+                    nombre_tarjeta = datos_adaptador[0].strip()
+                    direccion_mac = validar_mac(datos_adaptador[1].strip())
 
-                    if nombre_interfaz and direccion_mac:
-                        return nombre_interfaz, direccion_mac
+                    if nombre_tarjeta and direccion_mac:
+                        return nombre_tarjeta, direccion_mac
 
-        elif sistema_operativo == "Linux":
+        elif sistema == "Linux":
 
             respuesta = subprocess.run(
                 ["ip", "route", "show", "default"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5
             )
 
-            elementos = respuesta.stdout.split()
+            if respuesta.returncode == 0:
+                partes_ruta = respuesta.stdout.split()
 
-            if "dev" in elementos:
-                nombre_interfaz = elementos[elementos.index("dev") + 1]
+                if "dev" in partes_ruta:
+                    posicion_dev = partes_ruta.index("dev")
 
-                with open(
-                    f"/sys/class/net/{nombre_interfaz}/address",
-                    "r"
-                ) as fichero:
-                    direccion_mac = validar_mac(fichero.read().strip())
+                    if posicion_dev + 1 < len(partes_ruta):
+                        nombre_tarjeta = partes_ruta[posicion_dev + 1]
 
-                if direccion_mac:
-                    return nombre_interfaz, direccion_mac
+                        with open(
+                            f"/sys/class/net/{nombre_tarjeta}/address",
+                            "r"
+                        ) as fichero:
+                            direccion_mac = validar_mac(fichero.read().strip())
 
-    except (OSError, subprocess.TimeoutExpired, IndexError):
-        pass
+                        if direccion_mac:
+                            return nombre_tarjeta, direccion_mac
+
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
+        return None, None
 
     return None, None
 
 
 # Comprueba si una máquina responde al ping.
-def comprobar_host(direccion_ip):
-    sistema_operativo = platform.system()
+def comprobar_host(ip):
+    sistema = platform.system()
 
-    if sistema_operativo == "Windows":
-        orden_sistema = [
-            "ping", "-n", "1", "-w", "1000", direccion_ip
+    if sistema == "Windows":
+        comando_ping = [
+            "ping", "-n", "1", "-w", "1000", ip
         ]
 
-    elif sistema_operativo == "Linux":
-        orden_sistema = [
-            "ping", "-c", "1", "-W", "1", direccion_ip
+    elif sistema == "Linux":
+        comando_ping = [
+            "ping", "-c", "1", "-W", "1", ip
         ]
 
     else:
         return False
 
     try:
-        respuesta = subprocess.run(
-            orden_sistema,
+        respuesta_ping = subprocess.run(
+            comando_ping,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=3
         )
 
-        return respuesta.returncode == 0
+        if respuesta_ping.returncode != 0:
+            return False
 
-    except (OSError, subprocess.TimeoutExpired):
+        if sistema == "Windows":
+            return "TTL=" in respuesta_ping.stdout.upper()
+
+        return True
+
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         return False
 
 
-# Función principal que controla los argumentos y ejecuta el programa.
+# Función principal que controla los argumentos.
 def main():
     parser = argparse.ArgumentParser(
         description="Herramienta para comprobar direcciones de red.",
@@ -142,6 +156,7 @@ def main():
 
     parser.add_argument(
         "-ip",
+        metavar="DIRECCION",
         help="Dirección IPv4 que se desea comprobar."
     )
 
@@ -157,85 +172,86 @@ def main():
         help="Comprueba si una dirección IP responde al ping."
     )
 
-    # Guarda los argumentos originales para comprobar su orden.
     argumentos = sys.argv[1:]
+
+    # Si no se introduce nada, muestra la ayuda.
+    if not argumentos:
+        parser.print_help()
+        return 0
 
     # Comprueba que no se repitan los modificadores.
     for modificador in ("-ip", "-mac", "-ping"):
 
         if argumentos.count(modificador) > 1:
             print(f"[ERROR] No puedes repetir {modificador}.")
-            sys.exit(2)
+            return 2
 
-    # Comprueba que -ping aparezca antes de -ip.
-    if "-ping" in argumentos and "-ip" in argumentos:
+    # Comprueba que -ping esté en la posición correcta.
+    if "-ping" in argumentos:
 
-        if argumentos.index("-ping") > argumentos.index("-ip"):
-            print("[ERROR] El modificador -ping debe aparecer antes de -ip.")
-            sys.exit(2)
+        if argumentos[0] != "-ping":
+            print(
+                "[ERROR] El modificador -ping debe ser el primer argumento: "
+                "python redtool.py -ping -ip DIRECCION"
+            )
+            return 2
+
+        if (
+            len(argumentos) < 3
+            or argumentos[1] != "-ip"
+            or argumentos[2].startswith("-")
+        ):
+            print("[ERROR] El modificador -ping debe ir seguido de -ip DIRECCION.")
+            return 2
 
     args = parser.parse_args()
 
-    # Comprueba que se haya introducido algún modificador.
-    if args.ip is None and not args.mac and not args.ping:
-        parser.print_help()
-        sys.exit(2)
+    codigo_salida = 0
 
-    error = False
-
-    # Comprueba si el equipo responde al ping.
-    if args.ping:
-
-        if args.ip is None:
-            print("[ERROR] Debes introducir una IP con -ip.")
-            error = True
-
-        else:
-            valida, motivo = validar_ip(args.ip)
-
-            if not valida:
-                print(f"[ERROR] La IP no es válida: {motivo}.")
-                error = True
-
-            elif comprobar_host(args.ip):
-                print(f"[OK] El equipo {args.ip} responde al ping.")
-
-            else:
-                print(f"[ERROR] El equipo {args.ip} no responde al ping.")
-                error = True
-
-    # Comprueba la IP si no se utiliza -ping.
-    elif args.ip is not None:
+    # Comprueba la IP y realiza el ping si se ha solicitado.
+    if args.ip is not None:
 
         valida, motivo = validar_ip(args.ip)
 
-        if valida:
-            print(f"[OK] La IP {args.ip} es válida.")
+        if not valida:
+            print(f"[ERROR] La IP {args.ip} no es válida: {motivo}.")
+            codigo_salida = 1
 
         else:
-            print(f"[ERROR] La IP {args.ip} no es válida: {motivo}.")
-            error = True
+            print(f"[OK] La IP {args.ip} es válida.")
 
-    # Busca y muestra la tarjeta de red y su dirección MAC.
+            if args.ping:
+
+                if comprobar_host(args.ip):
+                    print(
+                        f"[OK] La máquina {args.ip} está presente en la red "
+                        "(responde al ping)."
+                    )
+
+                else:
+                    print(
+                        f"[ERROR] La máquina {args.ip} no responde: "
+                        "no está presente en la red o bloquea el ping."
+                    )
+                    codigo_salida = 3
+
+    # Busca y muestra la tarjeta de red y su MAC.
     if args.mac:
 
         interfaz, mac = obtener_mac()
 
         if interfaz is None:
             print("[ERROR] No se ha encontrado ninguna tarjeta activa.")
-            error = True
+
+            if codigo_salida == 0:
+                codigo_salida = 1
 
         else:
             print(f"Interfaz activa: {interfaz}")
             print(f"MAC: {mac}")
 
-    # Devuelve un código de salida según el resultado.
-    if error:
-        sys.exit(1)
-
-    sys.exit(0)
+    return codigo_salida
 
 
-# Punto de entrada del programa.
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
